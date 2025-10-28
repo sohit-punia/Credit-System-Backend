@@ -12,24 +12,45 @@ const REFERRAL_CREDIT = parseInt(process.env.REFERRAL_CREDIT || "100", 10);
 // plugin should call this on install with { referralCode, refereeFigmaId, meta:{ip,userAgent} }
 async function createReferral(req, res, next) {
   try {
-    const { referralCode, refereeFigmaId, meta } = req.body;
-    if (!referralCode || !refereeFigmaId) return res.status(400).json({ message: "referralCode and refereeFigmaId required" });
+    console.log(">>> createReferral called");
+    // log the raw request early so we always see it
+    console.log("headers.x-plugin-key:", req.header("x-plugin-key"));
+    console.log("headers.x-user-id:", req.header("x-user-id"));
+    console.log("raw body:", JSON.stringify(req.body));
 
-    const referrer = await User.findOne({ referralCode });
-    if (!referrer) return res.status(404).json({ message: "Invalid referral code" });
+    const { referralCode: rawCode, refereeFigmaId, meta } = req.body;
+    if (!rawCode || !refereeFigmaId) {
+      console.log("-> Bad request: missing referralCode or refereeFigmaId");
+      return res.status(400).json({ message: "referralCode and refereeFigmaId required" });
+    }
+
+    // normalize the code: trim whitespace (keeps case-insensitive search below)
+    const referralCode = String(rawCode).trim();
+
+    // Case-insensitive exact match using regex to avoid accidental spacing/case issues
+    const referrer = await User.findOne({ referralCode: { $regex: `^${referralCode}$`, $options: "i" } });
+
+    if (!referrer) {
+      console.log("-> No referrer found for code:", JSON.stringify(referralCode));
+      return res.status(404).json({ message: "Invalid referral code" });
+    }
 
     // Prevent self-referral by figmaId
     if (referrer.figmaId === refereeFigmaId) {
+      console.log("-> Self-referral attempt blocked:", refereeFigmaId);
       return res.status(400).json({ message: "Self-referral not allowed" });
     }
 
     // Avoid duplicate referrals for same referee
-    const exists = await Referral.findOne({ refereeFigmaId, referralCode });
-    if (exists) return res.status(200).json({ message: "Referral already recorded", referralId: exists._id });
+    const exists = await Referral.findOne({ refereeFigmaId, referralCode: referrer.referralCode });
+    if (exists) {
+      console.log("-> Duplicate referral — already recorded:", exists._id);
+      return res.status(200).json({ message: "Referral already recorded", referralId: exists._1d });
+    }
 
     // create referral
     const referral = new Referral({
-      referralCode,
+      referralCode: referrer.referralCode, // use stored canonical code
       referrer: referrer._id,
       refereeFigmaId,
       meta
@@ -42,16 +63,20 @@ async function createReferral(req, res, next) {
     if (meta && meta.userAgent) {
       if (!referrer.userAgents.includes(meta.userAgent)) referrer.userAgents.push(meta.userAgent);
     }
+
     await referrer.save();
     await referral.save();
 
     await AuditLog.create({ event: "referral_created", details: { referralId: referral._id, referrer: referrer._id, refereeFigmaId } });
 
-    res.status(201).json({ message: "Referral recorded", referralId: referral._id });
+    console.log("-> Referral recorded:", referral._id.toString(), "for referrer:", referrer._id.toString());
+    // respond
+    return res.status(201).json({ message: "Referral recorded", referralId: referral._id });
   } catch (err) {
     next(err);
   }
 }
+
 
 // Plugin should call this endpoint when referee has enough activity (e.g., after using plugin for X minutes).
 // Body: { referralId, activeMinutes, meta }
